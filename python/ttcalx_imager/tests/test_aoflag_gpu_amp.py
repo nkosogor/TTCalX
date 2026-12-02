@@ -1,8 +1,8 @@
-"""aoflag_gpu amplitude entry point (flag_hour_amp).
+"""aoflag_gpu amplitude entry point (flag_hour_amp) and provenance().
 
 flag_hour_amp must give, bit for bit, the mask flag_hour ORs into every correlation: checked against the
 stored CPU AOFlagger references (tests/data/aoflag_ref_*.npz) and against flag_hour on random band-hours.
-The GPU tests skip without CuPy or a CUDA device; amplitude() runs anywhere."""
+The GPU tests skip without CuPy or a CUDA device; amplitude() and provenance() run anywhere."""
 import os
 
 import numpy as np
@@ -52,6 +52,18 @@ def test_amplitude_is_rounded_float32_modulus():
     assert a.dtype == np.float32
     assert np.array_equal(a.view(np.uint32)[np.isfinite(ref)], ref.view(np.uint32)[np.isfinite(ref)])
     assert np.array_equal(np.isnan(a), np.isnan(ref))
+
+
+def test_provenance_without_gpu():
+    p = ag.provenance()
+    assert p["strategy_md5"] == ag.STRATEGY_MD5
+    assert len(p["source_sha256"]) == 64 and p["source_sha256"] == ag.source_sha256()
+    assert p["module"].endswith("aoflag_gpu.py")
+    assert p["package_version"]
+    assert p["git_commit"] is None or len(p["git_commit"]) == 40
+    assert ag.matches_pin(p["source_sha256"][:12], p)
+    assert not ag.matches_pin("0" * 12, p)
+    assert ag.matches_pin("", p)                                     # no pin: anything matches
 
 
 @needs_cupy

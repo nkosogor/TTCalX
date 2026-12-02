@@ -88,6 +88,65 @@ _KERNELS = ("k_prep", "k_finite", "k_wmode", "k_vinit", "k_hsum", "k_vsum", "k_c
             "k_prep_amp", "k_mask_out")
 
 
+def source_sha256() -> str:
+    """SHA-256 over this module's two source files (aoflag_gpu.py, then aoflag_gpu.cu): identifies the
+    kernels a run used, installed or not."""
+    h = hashlib.sha256()
+    for p in (os.path.abspath(__file__), _SRC):
+        with open(p, "rb") as f:
+            h.update(f.read())
+    return h.hexdigest()
+
+
+def _git(*args: str) -> Optional[str]:
+    import subprocess
+    try:
+        r = subprocess.run(["git", "-C", _HERE, *args], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def _package_version() -> Optional[str]:
+    try:
+        with open(os.path.join(_HERE, "__init__.py")) as f:
+            for line in f:
+                if line.startswith("__version__"):
+                    return line.split("=", 1)[1].strip().strip("\"'")
+    except OSError:
+        pass
+    return None
+
+
+def provenance() -> dict:
+    """What flags a run: the module file, the ttcalx_imager version beside it, the SHA-256 of the sources,
+    the git commit of the checkout when the module is a tracked file of one (None otherwise; ``git_dirty``
+    tells whether its sources differ from that commit), the strategy md5 and the reference reproduced.
+    Callers record it with their results and may pin it (matches_pin)."""
+    names = [os.path.basename(os.path.abspath(__file__)), os.path.basename(_SRC)]
+    tracked = _git("ls-files", "--error-unmatch", *names) is not None
+    commit = _git("rev-parse", "HEAD") if tracked else None
+    dirty = bool(_git("status", "--porcelain", "--", *names)) if commit else None
+    return dict(module=os.path.abspath(__file__), package_version=_package_version(),
+                source_sha256=source_sha256(), git_commit=commit, git_dirty=dirty,
+                strategy_md5=STRATEGY_MD5, reference=AOFLAGGER_REFERENCE)
+
+
+def matches_pin(pin: str, prov: Optional[dict] = None) -> bool:
+    """True when `pin` (a caller's configured kernel pin) names these kernels: empty (no pin), a prefix
+    (>= 7 hex digits) of the clean git commit, or a prefix (>= 7) of source_sha256()."""
+    pin = (pin or "").strip().lower()
+    if not pin:
+        return True
+    if len(pin) < 7:
+        return False
+    prov = prov or provenance()
+    if prov.get("source_sha256", "").startswith(pin):
+        return True
+    commit = prov.get("git_commit") or ""
+    return bool(commit) and not prov.get("git_dirty") and commit.startswith(pin)
+
+
 def constants() -> np.ndarray:
     """struct AofConst: ThresholdConfig thresholds, lengths, low-pass kernels (as AOFlagger)."""
     f32 = np.float32
