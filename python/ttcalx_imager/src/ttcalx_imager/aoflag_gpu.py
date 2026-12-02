@@ -84,7 +84,8 @@ _KERNELS = ("k_prep", "k_finite", "k_wmode", "k_vinit", "k_hsum", "k_vsum", "k_c
             "k_rowrms", "k_timestep", "k_channel", "k_m1", "k_down", "k_hconv",
             "k_vconv_resid", "k_combine", "k_sir_h", "k_sir_v", "k_final", "k_scatter",
             "k_tr_u8", "k_tr_f32", "k_tr_or_u8", "k_fused", "k_scatter_bits",
-            "k_wmode_blk", "k_rowrms_w", "k_colrms_w", "k_allflag", "k_sumthr_smem", "k_linemax", "k_timestep_blk", "k_missbits", "k_fillrows")
+            "k_wmode_blk", "k_rowrms_w", "k_colrms_w", "k_allflag", "k_sumthr_smem", "k_linemax", "k_timestep_blk", "k_missbits", "k_fillrows",
+            "k_prep_amp", "k_mask_out")
 
 
 def constants() -> np.ndarray:
@@ -359,13 +360,18 @@ def _rms_cols(K, w, n_img, img, mask, out):
         _launch(K["k_colrms"], n_img * W, (img, mask, i32(n_img), i32(H), i32(W), out))
 
 
-def _flag_batch(K, w: "_Work", nb: int, data_f32, flag_u8, rows_d, sT: int, sR: int):
-    """Run the strategy on `nb` baselines; result (nb, H*W) u8 in w.out."""
+def _flag_batch(K, w: "_Work", nb: int, data_f32, flag_u8, rows_d, sT: int, sR: int, amp_in=None):
+    """Run the strategy on `nb` baselines; result (nb, H*W) u8 in w.out.  amp_in = (sTo, sRo): data_f32
+    holds amplitudes (4 per sample) and flag_u8 one OR-ed flag byte per sample (flag_hour_amp)."""
     H, W, Ws, ni = w.H, w.W, w.Ws, 4 * nb
     P, Ps = H * W, H * Ws
     i32, i64, f64 = np.int32, np.int64, np.float64
-    _launch(K["k_prep"], nb * P, (data_f32, flag_u8, rows_d, i64(sT), i64(sR), i32(nb), i32(H),
-                                  i32(W), w.amp, w.orig))
+    if amp_in is None:
+        _launch(K["k_prep"], nb * P, (data_f32, flag_u8, rows_d, i64(sT), i64(sR), i32(nb), i32(H),
+                                      i32(W), w.amp, w.orig))
+    else:
+        _launch(K["k_prep_amp"], nb * P, (data_f32, flag_u8, rows_d, i64(sT), i64(sR), i64(amp_in[0]),
+                                          i64(amp_in[1]), i32(nb), i32(H), i32(W), w.amp, w.orig))
     _launch(K["k_missbits"], nb * (W + H), (w.orig, i32(nb), i32(H), i32(W), w.missb, w.rowmiss))
     # iteration 1: sumthreshold 16, timestep / channel RMS, masked low-pass, residual
     _sumthreshold(K, w, nb, w.amp, w.orig, 2, 16.0)
@@ -718,6 +724,102 @@ def flag_hour(data, flags, rows=None, batch: Optional[int] = None, defines: str 
                                               np.int32(n), np.int32(nf), np.int32(nt), fv))
     cp.cuda.Device().synchronize()
     return res
+
+
+def amplitude(data: np.ndarray, out: Optional[np.ndarray] = None, tmp: Optional[np.ndarray] = None) -> np.ndarray:
+    """|V| of complex64 `data` as k_prep computes it: sqrtf(re * re + im * im) in float32, each operation
+    rounded (no fused multiply-add), so flag_hour_amp on it gives flag_hour's flags on `data`."""
+    re, im = data.real, data.imag
+    if out is None:
+        out = np.empty(data.shape, np.float32)
+    if tmp is None:
+        tmp = np.empty(data.shape, np.float32)
+    np.multiply(re, re, out=out)
+    np.multiply(im, im, out=tmp)
+    np.add(out, tmp, out=out)
+    np.sqrt(out, out=out)
+    return out
+
+
+def flag_hour_amp(amp, orig, rows=None, mask=None, batch: Optional[int] = None, defines: str = "",
+                  strategy: Optional[str] = None):
+    """flag_hour on amplitude input, CuPy arrays.  The strategy only reads |V| of each correlation and the
+    OR of the 4 correlations' flags, so with amp = amplitude(data) and orig = flags.any(axis=3) the result
+    is the mask flag_hour(data, flags, rows) ORs into every correlation.
+
+    amp: (n_time, n_rows, n_chan, 4) float32; orig: (n_time, n_rows, n_chan) uint8 / bool; rows: the rows
+    to flag (None = all).  Returns mask (n_time, n_rows, n_chan) uint8: orig OR-ed with the strategy's
+    flags for the listed rows, orig for the others (written into `mask` when given; it may be `orig`
+    itself).  Rows whose initial mask is full are not run; their mask is full either way, so flag_hour's
+    full_mask modes give the same mask here."""
+    import cupy as cp
+    if strategy is not None:
+        check_strategy(strategy)
+    if not (isinstance(amp, cp.ndarray) and isinstance(orig, cp.ndarray)):
+        raise TypeError("flag_hour_amp takes CuPy arrays")
+    if amp.ndim != 4 or amp.shape[3] != 4 or amp.dtype != np.float32:
+        raise ValueError(f"amp must be (n_time, n_rows, n_chan, 4) float32, got {amp.shape} {amp.dtype}")
+    if orig.shape != amp.shape[:3] or orig.dtype not in (np.uint8, np.bool_):
+        raise ValueError(f"orig must be {amp.shape[:3]} uint8 or bool, got {orig.shape} {orig.dtype}")
+    if 0 in amp.shape:
+        raise ValueError(f"empty amp {amp.shape}")
+    nt, nrow, nf, _ = amp.shape
+    if nf > MAX_CHAN:
+        raise ValueError(f"at most {MAX_CHAN} channels are supported, got {nf}")
+    if mask is not None and (not isinstance(mask, cp.ndarray) or mask.shape != orig.shape
+                             or mask.dtype not in (np.uint8, np.bool_) or not mask.flags.c_contiguous):
+        raise TypeError("mask must be a C-contiguous CuPy uint8 / bool array of the shape of orig")
+    if rows is None:
+        rows = np.arange(nrow, dtype=np.int64)
+    rows = np.asarray(rows.get() if hasattr(rows, "get") else rows)
+    if rows.ndim != 1 or (rows.size and not np.issubdtype(rows.dtype, np.integer)):
+        raise TypeError("rows must be a 1-D array of integer row indices")
+    rows = rows.astype(np.int64)
+    if rows.size and (rows.min() < 0 or rows.max() >= nrow or np.unique(rows).size != rows.size):
+        raise IndexError("rows out of range or duplicated")
+    a = cp.ascontiguousarray(amp)
+    if a.data.ptr % 16:
+        a = a.copy()                                      # k_prep_amp reads 16-byte float4 groups
+    o = cp.ascontiguousarray(orig).view(cp.uint8)
+    if mask is None:
+        mask = o.copy()
+    elif mask is not orig:
+        mask[...] = o
+    mv = mask.view(cp.uint8)
+    if rows.size == 0:
+        cp.cuda.Device().synchronize()
+        return mask
+    full = cp.asnumpy((o[:, rows] != 0).all(axis=(0, 2)))
+    rows = rows[~full]
+    if rows.size == 0:
+        cp.cuda.Device().synchronize()
+        return mask
+    # in place (mask is orig): the strategy reads each baseline's initial mask before k_mask_out of the
+    # same batch writes that baseline, and batches hold distinct rows, so no copy of the input is needed
+    K = _module(defines)
+    if batch is None:
+        nb = choose_batch(nt, nf, 1 << 30)
+        cached = _WORK.get((cp.cuda.Device().id, nf, nt))
+        if cached is not None:
+            nb = max(nb, cached.nb) if cached.nb * bytes_per_baseline(nt, nf) <= _mem_cap() else nb
+    else:
+        nb = int(batch)
+    if nb < 1:
+        raise ValueError("batch must be >= 1")
+    nb = min(nb, MAX_GRID_Z // 4)
+    w = _work(nb, nf, nt)
+    nb = min(nb, w.nb)
+    av = a.reshape(-1)
+    ov = o.reshape(-1)
+    sT, sR, sTo, sRo = nrow * nf * 4, nf * 4, nrow * nf, nf
+    for b0 in range(0, len(rows), nb):
+        r = cp.asarray(rows[b0:b0 + nb], dtype=cp.int64)
+        n = int(r.size)
+        _flag_batch(K, w, n, av, ov, r, sT, sR, amp_in=(sTo, sRo))
+        _launch(K["k_mask_out"], n * nf * nt, (w.out, r, np.int64(sTo), np.int64(sRo), np.int32(n),
+                                               np.int32(nf), np.int32(nt), mv.reshape(-1)))
+    cp.cuda.Device().synchronize()
+    return mask
 
 
 # ---------------------------------------------------------------------------------------------

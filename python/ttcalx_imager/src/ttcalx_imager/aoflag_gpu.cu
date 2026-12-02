@@ -402,6 +402,43 @@ extern "C" __global__ void k_prep(const float* __restrict__ data, const u8* __re
   orig[(long)b * P + pix] = *(const u32*)(flag + base) != 0u;
 }
 
+/* k_prep for amplitude input (flag_hour_amp): the caller computed |V| of each correlation as
+ * sqrtf(re * re + im * im) in float32 without contraction (bit-equal to k_prep's) and keeps the OR of
+ * the 4 correlations' flags as one byte.  amp_in[x * sT + row * sR + y * 4 + p] (16-byte aligned
+ * groups of 4), orig_in[x * sTo + row * sRo + y].  Same thread layout and outputs as k_prep. */
+extern "C" __global__ void k_prep_amp(const float* __restrict__ amp_in, const u8* __restrict__ orig_in,
+                                      const long* __restrict__ rows, long sT, long sR, long sTo,
+                                      long sRo, int B, int H, int W, float* __restrict__ amp,
+                                      u8* __restrict__ orig) {
+  long t = TID;
+  long P = (long)H * W;
+  if (t >= (long)B * P) return;
+  int b = (int)(t / P);
+  long q = t % P;                       /* consecutive threads: consecutive channels (coalesced) */
+  int x = (int)(q / H), y = (int)(q % H);
+  long pix = (long)y * W + x;
+  float4 a = *(const float4*)(amp_in + (long)x * sT + rows[b] * sR + (long)y * 4);
+  float* o = amp + (long)b * 4 * P + pix;
+  o[0] = a.x;
+  o[P] = a.y;
+  o[2 * P] = a.z;
+  o[3 * P] = a.w;
+  orig[(long)b * P + pix] = orig_in[(long)x * sTo + rows[b] * sRo + y] != 0;
+}
+
+/* The result mask (w.out, (b, y * W + x)) OR-ed into the caller's (time, row, channel) byte mask. */
+extern "C" __global__ void k_mask_out(const u8* __restrict__ out, const long* __restrict__ rows,
+                                      long sTo, long sRo, int B, int H, int W,
+                                      u8* __restrict__ mask) {
+  long t = TID;
+  long P = (long)H * W;
+  if (t >= (long)B * P) return;
+  int b = (int)(t / P);
+  long q = t % P;                       /* consecutive threads: consecutive channels */
+  int x = (int)(q / H), y = (int)(q % H);
+  if (out[(long)b * P + (long)y * W + x]) mask[(long)x * sTo + rows[b] * sRo + y] = 1;
+}
+
 /* ---- ThresholdConfig::ExecuteWithMissing (Rayleigh, horizontal + vertical) ---- */
 
 /* Image2D::MakeFiniteCopy (non-finite -> 0) and clear the working mask
