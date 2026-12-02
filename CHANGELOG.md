@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased (`feature/aoflag-gpu`, on v0.5.0)
+
+### Bit-exact GPU AOFlagger (`python/ttcalx_imager/src/ttcalx_imager/aoflag_gpu.py`, `aoflag_gpu.cu`)
+
+- What: the OVRO-LWA AOFlagger strategy `LWA_opt_GH1.lua` (md5 `78a63457...`) on the GPU (CuPy + NVRTC),
+  reproducing AOFlagger 3.2.1 (Python wheel of the `development` env) bit for bit. A new module only: nothing
+  else in TTCalX changes, and nothing calls it unless a caller opts in (gsi `v3.aoflag_engine: gpu`,
+  fast-calibration `--aoflagger-engine gpu`); both fall back to the CPU AOFlagger on any GPU problem.
+- API: `flag_hour(data, flags, rows=, out=, full_mask="or"|"keep")` (numpy on all GPUs, or CuPy),
+  `flag_many(calls)`, `flag_hour_amp(amp, orig, rows=, mask=)` + `amplitude(data)` (amplitude input for gsi),
+  `register_host` / `unregister_host`, `free_buffers`, `check_strategy`, `provenance()`, `source_sha256()`,
+  `matches_pin(pin)`. `full_mask="or"` (default) is gsi `aoflag_hour`'s handling of fully flagged baselines,
+  `"keep"` fast-calibration `aoflag_worker`'s.
+- Exactness: 0 differing flags against the CPU AOFlagger on the stored references (9 synthetic cases, incl.
+  1025 / 2048 channels and 2049 / 4100 time steps), the 20 further synthetic suite cases, gsi band-hours
+  (13 and 82 MHz, 2 x 1.06e9 samples) and the fast-calibration subbands (15 x 6 x 192, per correlation).
+- Speed (lwacalim05, 2 x A4000): gsi band-hour (359 x 61776 x 48) 3.1-4.1 s of kernels on one GPU
+  (CPU AOFlagger 28-32 s on 24 processes); fast-calibration 15 subbands 4.1-4.7 s on 2 GPUs (CPU 43.5 s).
+- Tests: `tests/test_aoflag_gpu.py`, `tests/test_aoflag_gpu_amp.py` (GPU tests skip without CuPy / a device).
+- Development history: TTCalX branches `exp/aoflag-gpu` and `exp/aoflag-gpu-fast` (up to 4117323, on 9f6b345);
+  this branch is that code squashed onto v0.5.0 plus the amplitude entry point and provenance.
+
 ## v0.5.0 (2026-11-24, gsi v5)
 
 Two speed paths, both **off by default**: with default settings the peeler and the imager behave as in v0.4.0
