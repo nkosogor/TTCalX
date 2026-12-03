@@ -419,9 +419,12 @@ def _rms_cols(K, w, n_img, img, mask, out):
         _launch(K["k_colrms"], n_img * W, (img, mask, i32(n_img), i32(H), i32(W), out))
 
 
-def _flag_batch(K, w: "_Work", nb: int, data_f32, flag_u8, rows_d, sT: int, sR: int, amp_in=None):
+def _flag_batch(K, w: "_Work", nb: int, data_f32, flag_u8, rows_d, sT: int, sR: int, amp_in=None,
+                final_timestep: bool = True):
     """Run the strategy on `nb` baselines; result (nb, H*W) u8 in w.out.  amp_in = (sTo, sRo): data_f32
-    holds amplitudes (4 per sample) and flag_u8 one OR-ed flag byte per sample (flag_hour_amp)."""
+    holds amplitudes (4 per sample) and flag_u8 one OR-ed flag byte per sample (flag_hour_amp).
+    final_timestep=False: the strategy without its last step, threshold_timestep_rms(4) on the residual
+    (flag_window_amp); w.crms[:nb] then holds the per-timestep RMS values that step would have tested."""
     H, W, Ws, ni = w.H, w.W, w.Ws, 4 * nb
     P, Ps = H * W, H * Ws
     i32, i64, f64 = np.int32, np.int64, np.float64
@@ -455,7 +458,10 @@ def _flag_batch(K, w: "_Work", nb: int, data_f32, flag_u8, rows_d, sT: int, sR: 
     _launch(K["k_sir_v"], nb * W, (w.comb, w.orig, i32(nb), i32(H), i32(W), w.sirw, w.siri,
                                    i64(H + 1)))
     _rms_cols(K, w, nb, w.simg, w.comb, w.crms)
-    _timestep(K, w, nb, 4.0)
+    if final_timestep:
+        _timestep(K, w, nb, 4.0)
+    else:
+        w.fcol[:nb].fill(0)
     _launch(K["k_final"], nb * P, (w.comb, w.fcol, w.nonfin, i32(nb), i32(H), i32(W), w.out))
 
 
@@ -522,6 +528,24 @@ def free_buffers() -> None:
     _FUSED.clear()
     cp.get_default_memory_pool().free_all_blocks()
     cp.get_default_pinned_memory_pool().free_all_blocks()
+
+
+def make_work(n_baselines: int, n_chan: int, n_time: int) -> "_Work":
+    """Private work buffers for batches of up to `n_baselines` baselines of (n_chan x n_time) images on the
+    current device, for a caller that keeps its own set (flag_window_amp(work=...)) instead of the module's
+    shared cache, which holds one image shape per device.  BYTES_PER_PIXEL * n_time * n_chan bytes each."""
+    if n_baselines < 1 or n_chan < 1 or n_time < 1:
+        raise ValueError(f"make_work needs positive sizes, got {(n_baselines, n_chan, n_time)}")
+    if n_chan > MAX_CHAN:
+        raise ValueError(f"at most {MAX_CHAN} channels are supported, got {n_chan}")
+    return _Work(min(int(n_baselines), MAX_GRID_Z // 4), int(n_chan), int(n_time))
+
+
+def drop_work(n_chan: int, n_time: int) -> None:
+    """Drop the shared cached work buffers of one image shape on the current device (no-op if none), e.g. after
+    a one-off call whose time axis the next call will not reuse; the memory goes back to CuPy's pool."""
+    import cupy as cp
+    _WORK.pop((cp.cuda.Device().id, int(n_chan), int(n_time)), None)
 
 
 def _check_inputs(data, flags, rows, xp):
@@ -879,6 +903,80 @@ def flag_hour_amp(amp, orig, rows=None, mask=None, batch: Optional[int] = None, 
                                                np.int32(nf), np.int32(nt), mv.reshape(-1)))
     cp.cuda.Device().synchronize()
     return mask
+
+
+def flag_window_amp(amp, orig, rows=None, work: Optional["_Work"] = None, batch: Optional[int] = None,
+                    defines: str = ""):
+    """The strategy WITHOUT its final threshold_timestep_rms(4), on amplitude input (CuPy arrays): the window
+    step of a streaming flagger, which applies that last test itself over a longer per-baseline history.
+
+    amp: (n_time, n_rows, n_chan, 4) float32; orig: (n_time, n_rows, n_chan) uint8 / bool (the OR of the 4
+    correlations' input flags); rows: the rows to flag (None = all).  Returns (mask, crms):
+      mask (n_time, n_rows, n_chan) uint8: orig OR-ed with the strategy's flags before its final timestep
+           test, for the listed rows; orig for the others (rows whose initial mask is full are not run);
+      crms (n_rows, n_time) float32: per time step, the RMS over the unflagged channels of |XX + YY| of the
+           residual -- the values threshold_timestep_rms(4) would test -- for the rows run; NaN elsewhere.
+    The final test on crms of the same call (AOFlagger's rule) reproduces flag_hour_amp's mask exactly.
+    work: private work buffers (make_work(nb, n_chan, n_time)); default the shared cache (as flag_hour_amp).
+    batch: baselines per pass (default: work.nb, or from AOFLAG_GPU_MEM_GB and the free memory)."""
+    import cupy as cp
+    if not (isinstance(amp, cp.ndarray) and isinstance(orig, cp.ndarray)):
+        raise TypeError("flag_window_amp takes CuPy arrays")
+    if amp.ndim != 4 or amp.shape[3] != 4 or amp.dtype != np.float32:
+        raise ValueError(f"amp must be (n_time, n_rows, n_chan, 4) float32, got {amp.shape} {amp.dtype}")
+    if orig.shape != amp.shape[:3] or orig.dtype not in (np.uint8, np.bool_):
+        raise ValueError(f"orig must be {amp.shape[:3]} uint8 or bool, got {orig.shape} {orig.dtype}")
+    if 0 in amp.shape:
+        raise ValueError(f"empty amp {amp.shape}")
+    nt, nrow, nf, _ = amp.shape
+    if nf > MAX_CHAN:
+        raise ValueError(f"at most {MAX_CHAN} channels are supported, got {nf}")
+    if work is not None and (work.H != nf or work.W != nt):
+        raise ValueError(f"work buffers are for ({work.H} x {work.W}) images, the window is ({nf} x {nt})")
+    if rows is None:
+        rows = np.arange(nrow, dtype=np.int64)
+    rows = np.asarray(rows.get() if hasattr(rows, "get") else rows)
+    if rows.ndim != 1 or (rows.size and not np.issubdtype(rows.dtype, np.integer)):
+        raise TypeError("rows must be a 1-D array of integer row indices")
+    rows = rows.astype(np.int64)
+    if rows.size and (rows.min() < 0 or rows.max() >= nrow or np.unique(rows).size != rows.size):
+        raise IndexError("rows out of range or duplicated")
+    a = cp.ascontiguousarray(amp)
+    if a.data.ptr % 16:
+        a = a.copy()                                      # k_prep_amp reads 16-byte float4 groups
+    o = cp.ascontiguousarray(orig).view(cp.uint8)
+    mask = o.copy()
+    crms = cp.full((nrow, nt), cp.nan, cp.float32)
+    if rows.size:
+        full = cp.asnumpy((o[:, rows] != 0).all(axis=(0, 2)))
+        rows = rows[~full]
+    if rows.size == 0:
+        cp.cuda.Device().synchronize()
+        return mask, crms
+    K = _module(defines)
+    if work is None:
+        nb = int(batch) if batch is not None else choose_batch(nt, nf, 1 << 30)
+        nb = min(nb, MAX_GRID_Z // 4)
+        if nb < 1:
+            raise ValueError("batch must be >= 1")
+        w = _work(nb, nf, nt)
+    else:
+        w = work
+        nb = int(batch) if batch is not None else w.nb
+        if nb < 1:
+            raise ValueError("batch must be >= 1")
+    nb = min(nb, w.nb)
+    av, ov, mv = a.reshape(-1), o.reshape(-1), mask.reshape(-1)
+    sT, sR, sTo, sRo = nrow * nf * 4, nf * 4, nrow * nf, nf
+    for b0 in range(0, len(rows), nb):
+        r = cp.asarray(rows[b0:b0 + nb], dtype=cp.int64)
+        n = int(r.size)
+        _flag_batch(K, w, n, av, ov, r, sT, sR, amp_in=(sTo, sRo), final_timestep=False)
+        _launch(K["k_mask_out"], n * nf * nt, (w.out, r, np.int64(sTo), np.int64(sRo), np.int32(n),
+                                               np.int32(nf), np.int32(nt), mv))
+        crms[r] = w.crms[:n]
+    cp.cuda.Device().synchronize()
+    return mask, crms
 
 
 # ---------------------------------------------------------------------------------------------
