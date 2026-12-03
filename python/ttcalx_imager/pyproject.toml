@@ -28,6 +28,11 @@ ttcalx-image = "ttcalx_imager.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# the GPU AOFlagger's CUDA source (aoflag_gpu.cu, compiled at run time) must ship with the module in wheels
+# and non-editable installs
+[tool.setuptools.package-data]
+ttcalx_imager = ["*.cu"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["gpu: needs CuPy + cuFINUFFT and a CUDA device"]
