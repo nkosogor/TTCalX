@@ -505,3 +505,103 @@ def test_threshold_strategy_flags_spikes_without_gpu():
     f = StreamingFlagger(6, 8, CameraFlagConfig(**SMALL, lane="binned"), backend="numpy", strategy=st)
     out = [d for i in range(30) for d in f.push(amp[i], mask[i])] + f.flush()
     assert [d.index for d in out] == list(range(30)) and out[10].mask[2, 4]
+
+
+class FlakyStrategy:
+    """STRAT, raising a MemoryError (as a GPU out of memory) at the given window / full calls, once each."""
+
+    def __init__(self, fail_window=(), fail_full=()):
+        self.n_window = self.n_full = 0
+        self.fail_window, self.fail_full = set(fail_window), set(fail_full)
+
+    def window(self, amp, orig):
+        self.n_window += 1
+        if self.n_window in self.fail_window:
+            raise MemoryError("out of memory (test, window)")
+        return STRAT.window(amp, orig)
+
+    def full(self, amp, orig):
+        self.n_full += 1
+        if self.n_full in self.fail_full:
+            raise MemoryError("out of memory (test, full)")
+        return STRAT.full(amp, orig)
+
+    def release(self):
+        pass
+
+
+class FlakyBins(StreamingFlagger):
+    """A flagger whose 1-min bin fails once for each block end in `fail_at` (a close before the snapshot is
+    appended (new_block), and a close of a full block after it)."""
+
+    def __init__(self, *a, fail_at=(), **kw):
+        super().__init__(*a, **kw)
+        self.fail_at = set(fail_at)
+
+    def _make_bin(self, b, end):
+        if end in self.fail_at:
+            self.fail_at.discard(end)
+            raise MemoryError(f"out of memory (test, bin ending at {end})")
+        return super()._make_bin(b, end)
+
+
+@pytest.mark.parametrize("lane,store", [("full", "float16"), ("binned", "float32"), ("full", "float32")])
+@pytest.mark.parametrize("resume", ["decide", "next"])
+def test_a_failure_leaves_the_stream_usable(lane, store, resume):
+    """GPU out-of-memory errors while appending (a bin) or deciding (window / lane strategy) at several points:
+    an append failure leaves n unchanged and the same push succeeds again; a deciding failure keeps the snapshot,
+    and decide() (or the next push) returns every decision, once and in order, with the masks, parts and counts of
+    a stream without failures."""
+    ntp = 50
+    c = CameraFlagConfig(**SMALL, lane=lane, store=store)
+    amp, mask = make_stream(ntp + 70, 24, 16, seed=11)
+    T = amp.shape[0]
+
+    def kw(i):                                               # blocks [0, 2), [2, 8), ..., a short one [62, 63)
+        return dict(new_hour=(i == ntp), new_block=i in (2, 63), tag=f"s{i}")
+    ref_f = StreamingFlagger(24, 16, c, backend="numpy", strategy=STRAT, keep_parts=True)
+    ref = {d.index: d for i in range(T) for d in ref_f.push(amp[i], mask[i], **kw(i))}
+    ref.update({d.index: d for d in ref_f.flush()})
+    # bins: the block [62, 63) closes before snapshot 63 is appended, [26, 32) after snapshot 31 is
+    strat = FlakyStrategy(fail_window={3, 17, 18, 41}, fail_full={5, 22})
+    f = FlakyBins(24, 16, c, backend="numpy", strategy=strat, keep_parts=True, fail_at={63, 32})
+    got, order = {}, []
+    append_failures = decide_failures = 0
+
+    def take(ds):
+        for d in ds:
+            got[d.index] = d
+            order.append(d.index)
+
+    for i in range(T):
+        for attempt in range(5):
+            n0 = f.n
+            try:
+                take(f.push(amp[i], mask[i], **kw(i)) if f.n == i else f.decide())
+                break
+            except MemoryError:
+                if f.n == n0 and n0 == i:
+                    append_failures += 1                     # nothing appended: push it again
+                else:
+                    assert f.n == i + 1
+                    decide_failures += 1
+                    if resume == "next":                     # the next push decides it
+                        break
+        else:
+            pytest.fail(f"snapshot {i}: still failing")
+    for attempt in range(5):
+        try:
+            take(f.flush())
+            break
+        except MemoryError:
+            decide_failures += 1
+    assert append_failures >= 1 and decide_failures >= 4 and not f.fail_at
+    assert order == list(range(T)) and sorted(ref) == order and f.pending() == 0
+    for i in ref:
+        assert np.array_equal(got[i].mask, ref[i].mask), i
+        assert got[i].tag == ref[i].tag and got[i].block == ref[i].block and got[i].lookahead == ref[i].lookahead
+        for k in ("window", "crms", "timestep", "persistent", "lane"):
+            a, b = got[i].parts[k], ref[i].parts[k]
+            assert (a is None) == (b is None) and (a is None or np.array_equal(a, b, equal_nan=True)), (i, k)
+    for k in ("pushed", "decided", "blocks", "flags", "store_overflow", "store_underflow"):
+        assert f.stats[k] == ref_f.stats[k], k

@@ -50,6 +50,14 @@ of the 4 input flags, both over the cross-correlation rows)::
 
 ``backend="numpy"`` with a ``strategy`` (e.g. ``ThresholdStrategy``) runs the same bookkeeping without a GPU
 (tests, dry runs).  Not thread-safe: one caller thread per instance.
+
+Failures (e.g. a GPU out of memory) leave the state usable.  ``push`` appends the snapshot (``n`` counts it) and
+then decides the blocks that are ready.  An exception while appending leaves the state as it was before the call
+(``n`` unchanged): the same push can be made again.  An exception while deciding leaves the snapshot appended,
+keeps the decisions already made in that call, and leaves the block that failed undecided: ``decide()`` (or the
+next ``push`` / ``flush``) decides it again and returns the kept decisions with the new ones, so every snapshot is
+still decided once, in order, with the masks of an uninterrupted stream.  ``flush`` can be called again after an
+exception.
 """
 from __future__ import annotations
 
@@ -563,6 +571,7 @@ class StreamingFlagger:
         self._hour_block0 = 0
         self._tags: Dict[int, Any] = {}
         self._decided = 0                # blocks decided
+        self._ready: List[Decision] = []  # decisions made before an exception, returned by the next call
         self.flushed = False
         self.stats: Dict[str, Any] = dict(pushed=0, decided=0, blocks=0, store_overflow=0, store_underflow=0,
                                           lane_truncated=0,
@@ -587,43 +596,59 @@ class StreamingFlagger:
         i = self.n
         if new_hour or i == 0:
             new_block = True
+        # what can fail (the encoding, the device copies, the bin of the block this snapshot closes) comes before
+        # the state changes, so an exception here leaves the flagger as it was (module docstring, Failures)
+        exps = exps_d = None
+        over = under = 0
+        if self.sdt == np.float16:
+            stored, exps, over, under = encode_f16(np.asarray(amp, dtype=np.float32), np)
+            exps_d = self.xp.asarray(exps)
+        else:
+            stored = np.ascontiguousarray(amp, dtype=np.float32)
+        m8 = (mask != 0).astype(np.uint8)
+        stored_d = self.xp.asarray(stored)
+        m8_d = self.xp.asarray(m8)
+        lane_bits = _pack(m8.astype(bool), np) if self.lane_amp is not None else None
+        if self._open is not None and (new_block or i - self._open.start >= self.cfg.block):
+            self._close(i)                    # (a full block is still open only when its close failed)
+        # the state changes: copies into the preallocated rings
+        if new_hour or i == 0:
             self._hour_start = i
             self._hour_block0 = self._next_block
-        if self._open is not None and new_block:
-            self._close(i)
         if self._open is None:
             self._open = _Block(self._next_block, i, None, self._hour_start, self._hour_block0)
             self._next_block += 1
             self.blocks.append(self._open)
-        exps = None
-        if self.sdt == np.float16:
-            stored, exps, over, under = encode_f16(np.asarray(amp, dtype=np.float32), np)
-            self.stats["store_overflow"] += over
-            self.stats["store_underflow"] += under
-            self.aexp.put(i, self.xp.asarray(exps))
-        else:
-            stored = np.ascontiguousarray(amp, dtype=np.float32)
-        m8 = (mask != 0).astype(np.uint8)
-        self.amp.put(i, self.xp.asarray(stored))
-        self.msk.put(i, self.xp.asarray(m8))
+        if exps_d is not None:
+            self.aexp.put(i, exps_d)
+        self.amp.put(i, stored_d)
+        self.msk.put(i, m8_d)
         if self.lane_amp is not None:
             k = i % self.cfg.lane_capacity
             self.lane_amp[k] = stored
             if exps is not None:
                 self.lane_exp[k] = exps
-            self.lane_msk[k] = _pack(m8.astype(bool), np)
+            self.lane_msk[k] = lane_bits
             self.lane_have[k] = i
         self._tags[i] = tag
         self.n = i + 1
         self.stats["pushed"] = self.n
-        if self.n - self._open.start >= self.cfg.block:
-            self._close(self.n)
+        self.stats["store_overflow"] += over
+        self.stats["store_underflow"] += under
         self._time("push", t0)
+        return self.decide()
+
+    def decide(self) -> List[Decision]:
+        """Close the open block if it is full and decide the blocks that are ready: what ``push`` does after
+        appending its snapshot.  After a ``push`` that raised while deciding (``n`` counts its snapshot), call
+        this (or push the next snapshot) to get its decisions; those made before the exception come first."""
+        if self._open is not None and self.n - self._open.start >= self.cfg.block:
+            self._close(self.n)
         return self._decide_ready(final=False)
 
     def flush(self) -> List[Decision]:
         """End of the stream: close the open block and decide every remaining block with the look-ahead there
-        is.  No push afterwards."""
+        is.  No push afterwards; after an exception, call flush again."""
         if self.flushed:
             return []
         if self._open is not None:
@@ -661,12 +686,13 @@ class StreamingFlagger:
 
     # ------------------------------------------------------------------ blocks
     def _close(self, end: int) -> None:
+        """Close the open block at `end`; its bin is made first, so an exception leaves the block open."""
         b = self._open
+        if self.bins is not None:
+            self._make_bin(b, end)
         b.end = end
         self._open = None
         self.stats["blocks"] += 1
-        if self.bins is not None:
-            self._make_bin(b)
 
     def _amp_take(self, a: int, b: int, rows: slice):
         """Stored amplitudes of snapshots [a, b), rows, as float32 (float16 storage: up-cast and rescaled)."""
@@ -675,23 +701,24 @@ class StreamingFlagger:
             return v.astype(np.float32)
         return decode_f16(v, self.aexp.take(a, b, rows), self.xp)
 
-    def _make_bin(self, b: _Block) -> None:
-        """The block's 1-min bin: mean of the stored amplitudes over its unflagged snapshots (float32, then the
-        store dtype), flagged when fewer than min(bin_min_unflagged, length) snapshots are unflagged."""
+    def _make_bin(self, b: _Block, end: int) -> None:
+        """The 1-min bin of block b ending at `end`: mean of the stored amplitudes over its unflagged snapshots
+        (float32, then the store dtype), flagged when fewer than min(bin_min_unflagged, length) snapshots are
+        unflagged."""
         xp = self.xp
         t0 = time.perf_counter()
-        d = self._amp_take(b.start, b.end, slice(None))
-        m = self.msk.take(b.start, b.end, slice(None)) != 0
+        d = self._amp_take(b.start, end, slice(None))
+        m = self.msk.take(b.start, end, slice(None)) != 0
         w = (~m).astype(xp.float32)
         n = w.sum(0)
         # flagged samples contribute exactly 0 (a non-finite input amplitude must not make the mean NaN)
         v = xp.where(w[..., None] > 0, d, 0).astype(xp.float32).sum(0) / xp.maximum(n, 1)[..., None]
-        flag = n < min(self.cfg.bin_min_unflagged, b.end - b.start)
+        flag = n < min(self.cfg.bin_min_unflagged, end - b.start)
         if self.sdt == np.float16:
             v16, exps, over, under = encode_f16(v, xp)
+            self.bins.put(b.index, v16, flag, exps)
             self.stats["store_overflow"] += over
             self.stats["store_underflow"] += under
-            self.bins.put(b.index, v16, flag, exps)
         else:
             self.bins.put(b.index, v, flag)
         self._time("bins", t0)
@@ -704,18 +731,25 @@ class StreamingFlagger:
         raise RuntimeError(f"camera flagger: no block holds snapshot {i}")
 
     def _decide_ready(self, final: bool) -> List[Decision]:
-        out: List[Decision] = []
-        while True:
-            pend = [b for b in self.blocks if b.index == self._decided]
-            if not pend:
-                break
-            b = pend[0]
-            if b.end is None:
-                break
-            if not final and b.end + self.cfg.lookahead > self.n:
-                break
-            out.extend(self._decide(b, min(self.n, b.end + self.cfg.lookahead)))
-            self._decided += 1
+        """Decide every block that is ready, oldest first.  An exception keeps the decisions made before it for
+        the next call (the failed block stays undecided and its state untouched)."""
+        out: List[Decision] = self._ready
+        self._ready = []
+        try:
+            while True:
+                pend = [b for b in self.blocks if b.index == self._decided]
+                if not pend:
+                    break
+                b = pend[0]
+                if b.end is None:
+                    break
+                if not final and b.end + self.cfg.lookahead > self.n:
+                    break
+                out.extend(self._decide(b, min(self.n, b.end + self.cfg.lookahead)))
+                self._decided += 1
+        except BaseException:
+            self._ready = out
+            raise
         self._prune()
         return out
 
@@ -804,11 +838,11 @@ class StreamingFlagger:
         if lane is not None:
             final |= lane[None]
         host = final.get() if self.backend == "cupy" else final
-        self._account(b, noTS, ts, pers, lane, final)
-        # state for the next blocks
-        self._crms_put(s, crms_b)
-        self._pers_advance(s, e, noTS)
         parts = self._parts(noTS, crms_b, ts, pers, lane) if self.keep_parts else None
+        # state for the next blocks (the persistence update computes before it changes anything), then the counts
+        self._pers_advance(s, e, noTS)
+        self._crms_put(s, crms_b)
+        self._account(b, noTS, ts, pers, lane, final)
         out = []
         for j, i in enumerate(range(s, e)):
             pj = None if parts is None else dict(window=parts["window"][j], crms=parts["crms"][:, j],
@@ -846,13 +880,18 @@ class StreamingFlagger:
         if self._pers_hi != s:
             raise RuntimeError(f"camera flagger: persistence count at {self._pers_hi}, block starts at {s}")
         lo_new = max(0, e - H)
-        for i in range(self._pers_lo, lo_new):
-            self.pers_count -= _unpack(self.pers_bits[i % H], self.n_chan, xp).astype(np.int32)
-        self._pers_lo = max(self._pers_lo, lo_new)
+        # what allocates first (the masks leaving the span, read before the new ones overwrite their ring slots),
+        # then the count changes: an exception leaves it as it was
+        drop = [_unpack(self.pers_bits[i % H], self.n_chan, xp).astype(np.int32)
+                for i in range(self._pers_lo, lo_new)]
         bits = _pack(noTS, xp)
+        add = noTS.sum(0, dtype=np.int32)
+        for x in drop:
+            self.pers_count -= x
+        self._pers_lo = max(self._pers_lo, lo_new)
         for j, i in enumerate(range(s, e)):
             self.pers_bits[i % H] = bits[j]
-        self.pers_count += noTS.sum(0, dtype=np.int32)
+        self.pers_count += add
         self._pers_hi = e
 
     # ------------------------------------------------------------------ lane
