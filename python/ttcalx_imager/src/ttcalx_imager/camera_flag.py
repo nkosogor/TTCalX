@@ -85,9 +85,10 @@ class CameraFlagConfig:
     lane_min: int = 60             # snapshots of the clock hour before the lane runs on the hour so far
     store: str = "float16"         # float16 | float32
     lane_capacity: int = 400       # full lane: host ring (snapshots); must hold the hour so far + the look-ahead
-    row_batch: int = 2048          # rows per window / lane gather on the device
+    # memory knobs (the masks do not depend on them: rows and baselines are flagged independently)
+    row_batch: int = 1024          # rows per window / lane gather on the device
     window_mem_gb: float = 1.0     # work memory of the window strategy
-    lane_mem_gb: float = 2.0       # work memory of the lane strategy
+    lane_mem_gb: float = 1.0       # work memory of the lane strategy
     host_threads: int = 4          # threads gathering the full lane's rows from the host ring
 
     def __post_init__(self) -> None:
@@ -444,6 +445,57 @@ def bin_capacity(c: CameraFlagConfig) -> int:
     if c.lane == "binned":
         cap = max(cap, c.lane_bins + ahead + 12)
     return cap
+
+
+def estimate_memory(n_rows: int, n_chan: int, config: CameraFlagConfig = UNIFORM) -> Dict[str, int]:
+    """Bytes a StreamingFlagger(n_rows, n_chan, config) on the GPU needs, without allocating anything.
+
+    device_state  the resident state (rings, bins, RMS history, persistence): equal to memory()["device"]
+    device_kept   the window strategy's work buffers (window_mem_gb), kept between blocks
+    device_step   the larger of the window step's and the lane step's transient arrays for one row batch (the
+                  lane's with the lane strategy's work, lane_mem_gb), freed after the step
+    device_work   device_kept + device_step: the most the steps add while they run; an estimate, not a bound
+                  on CuPy's pool
+    device_peak   device_state + device_work
+    host          the full lane's host ring: equal to memory()["host"]
+
+    Whatever else shares the device pool stays allocated through a step (in gsi's camera engine the snapshot
+    imager's cached plans and tables: ~70 % of its per-snapshot peak), so a caller budgets
+    state + kept + max(step + resident, imaging peak), not state + work + imaging.  Measured (A4000, 61776 x 48,
+    float16, zenith-path imaging at 3122 px, row_batch 2048 / lane_mem_gb 2): pool high-water 13.5-13.6 GB for
+    9.3 GB of flagger peak.  row_batch 1024 / lane_mem_gb 1 (the defaults) halve the lane step's arrays and
+    work (3.62 -> 1.81 GB) without changing a mask."""
+    c = config
+    R, F = int(n_rows), int(n_chan)
+    isz = 2 if c.store == "float16" else 4
+    f16 = c.store == "float16"
+    Fb = (F + 7) // 8
+    ring = c.window + c.block
+    state = ring * R * F * 4 * isz + ring * R * F + (ring * R if f16 else 0)
+    if c.past_bins > 0 or c.lane == "binned":
+        cap = bin_capacity(c)
+        state += cap * R * F * 4 * isz + cap * R * F + (cap * R if f16 else 0)
+    state += R * c.history * 4 + c.history * R * Fb + R * F * 4
+    host = 0
+    if c.lane == "full":
+        host = c.lane_capacity * R * F * 4 * isz + c.lane_capacity * R * Fb + (c.lane_capacity * R if f16 else 0)
+    nr = min(c.row_batch, R)
+    up = 32 if f16 else 4 * isz + 16             # float32 up-cast of a stored frame (decode: two temporaries)
+    L = c.prefix + c.window
+    window_step = L * nr * F * (16 + 1 + 1) + c.window * nr * F * (4 * isz + up) + c.block * R * F * 2
+    if c.lane == "full":
+        n = min(c.lane_capacity, c.history + c.lookahead + 2 * c.block)
+        lane_step = n * nr * F * (16 + 4 * isz + (16 if f16 else 0) + 3) + n * nr * Fb + int(c.lane_mem_gb * 1e9)
+    elif c.lane == "binned":
+        n = c.lane_bins + 2
+        lane_step = n * nr * F * (16 + up + 3) + int(c.lane_mem_gb * 1e9)
+    else:
+        lane_step = 0
+    kept = int(c.window_mem_gb * 1e9)
+    step = int(max(window_step, lane_step))
+    work = kept + step
+    return dict(device_state=int(state), device_kept=kept, device_step=step, device_work=int(work),
+                device_peak=int(state + work), host=int(host))
 
 
 # ---------------------------------------------------------------------------------------------- the flagger

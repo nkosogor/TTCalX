@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from ttcalx_imager.camera_flag import (UNIFORM, CameraFlagConfig, StreamingFlagger, ThresholdStrategy, decode_f16,
-                                       encode_f16, pow2, quantised_fraction, timestep_flags)
+                                       encode_f16, estimate_memory, pow2, quantised_fraction, timestep_flags)
 
 
 def round16(a):
@@ -394,6 +394,50 @@ def test_memory_and_summary():
     assert s["key"] == c.key() and s["n_rows"] == 10
     assert s["store_overflow"] == 0 and s["store_underflow"] == 0
     f.close()
+
+
+@pytest.mark.parametrize("lane", ["full", "binned", "off"])
+@pytest.mark.parametrize("store", ["float16", "float32"])
+@pytest.mark.parametrize("past_bins", [0, 2])
+def test_estimate_memory_equals_the_allocation(lane, store, past_bins):
+    c = CameraFlagConfig(**{**SMALL, "past_bins": past_bins}, lane=lane, store=store)
+    f = StreamingFlagger(11, 13, c, backend="numpy", strategy=STRAT)
+    est = estimate_memory(11, 13, c)
+    assert est["device_state"] + est["host"] == f.memory()["host"]          # numpy: everything on the host
+    assert est["device_peak"] == est["device_state"] + est["device_work"] and est["device_work"] > 0
+    assert est["device_work"] == est["device_kept"] + est["device_step"] and est["device_kept"] == int(1e9)
+    f.close()
+
+
+def test_estimate_memory_of_a_band():
+    """61776 cross baselines x 48 channels, UNIFORM: ~4.7 GB of device state in float16 (9.6 GB host ring),
+    ~8.6 GB in float32 (19.1 GB host ring), as the validation measured."""
+    e16 = estimate_memory(61776, 48)
+    e32 = estimate_memory(61776, 48, CameraFlagConfig(store="float32"))
+    assert 4.6e9 < e16["device_state"] < 4.8e9 and 9.5e9 < e16["host"] < 9.8e9
+    assert 8.5e9 < e32["device_state"] < 8.7e9 and 19.0e9 < e32["host"] < 19.3e9
+    assert 2.7e9 < e16["device_work"] < 2.9e9
+    # the defaults (row_batch 1024, lane_mem_gb 1): the lane step is the larger step, half of 2048 / 2 GB's
+    old = estimate_memory(61776, 48, CameraFlagConfig(row_batch=2048, lane_mem_gb=2.0))
+    assert old["device_state"] == e16["device_state"] and old["device_kept"] == e16["device_kept"] == int(1e9)
+    assert 3.6e9 < old["device_step"] < 3.65e9 and 1.8e9 < e16["device_step"] < 1.82e9
+    assert abs(2 * e16["device_step"] - old["device_step"]) < 1e6
+
+
+@pytest.mark.parametrize("lane", ["full", "binned"])
+def test_memory_knobs_do_not_change_the_masks(lane):
+    """row_batch, window_mem_gb and lane_mem_gb only bound the memory: the same stream gives the same masks and
+    RMS values with one row per batch, a few, or all rows at once (baselines are flagged independently)."""
+    amp, mask = make_stream(130, 24, 16, seed=5)
+    out = {}
+    for rb, wm, lm in ((1, 0.5, 0.5), (7, 1.0, 1.0), (24, 1.0, 2.0)):
+        c = CameraFlagConfig(**{**SMALL, "row_batch": rb, "window_mem_gb": wm, "lane_mem_gb": lm}, lane=lane)
+        f, got, _ = stream(amp, mask, 50, c)
+        out[rb] = [(got[i].mask, got[i].parts["crms"]) for i in sorted(got)]
+        assert c.key() == CameraFlagConfig(**SMALL, lane=lane).key()
+    for rb in (7, 24):
+        for (m1, r1), (m2, r2) in zip(out[1], out[rb]):
+            assert np.array_equal(m1, m2) and np.array_equal(r1, r2, equal_nan=True)
 
 
 def test_timestep_flags_rule():
