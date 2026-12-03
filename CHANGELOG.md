@@ -1,5 +1,67 @@
 # Changelog
 
+## v0.6.0 (unreleased, `feature/v0.6-camera`; gsi v6 camera mode)
+
+v0.5.1 plus a streaming AOFlagger for gsi's camera mode. Nothing existing changes behaviour: the peeler, the
+imager and the whole-hour AOFlagger are v0.5.1's (`flag_hour`, `flag_hour_amp` give the same flags).
+
+### Streaming flagger (`python/ttcalx_imager/src/ttcalx_imager/camera_flag.py`)
+
+- `StreamingFlagger(n_rows, n_chan, config)`: `push(amp, mask, new_hour=, new_block=, tag=)` returns the snapshots
+  whose flags became final; `flush()` at the end of a stream. Default configuration `UNIFORM`
+  (`120_12p60+h+P90+L.rollH.95`, the camB / camB2 study's one setting for all bands): per 1-min block, the strategy
+  without its final timestep test on a 20-min window ending 2 min after the block + 10 one-minute bins of the past;
+  AOFlagger's timestep rule over the trailing 359 RMS values; self-persistent cells (>= 90 %); the hour-so-far lane
+  (full strategy every block, >= 95 %; `lane="full" | "binned" | "off"`); float16 storage (`store`).
+- `CameraFlagConfig` (validated settings, `key()`), `AOFlaggerStrategy` (the GPU kernels), `ThresholdStrategy`
+  (a stand-in for tests and dry runs without a GPU), `timestep_flags` (the history test), `numpy` backend.
+- Tests: `tests/test_camera_flag.py` (CPU, part by part against an emulation of the study's reference scripts),
+  `tests/test_camera_flag_gpu.py` (GPU + the study's data: UNIFORM masks bit for bit; float16 vs float32).
+- float16 storage scaled per (snapshot, baseline) by a power of two (`encode_f16` / `decode_f16`; the 1-min bins
+  and the lane's host ring too). Before, amplitudes above 65504 became inf and the strategy flagged those
+  baselines: 835,674 values in a 73 MHz band-hour and 26.5 M at 32 MHz, ~165 short baselines flagged for whole
+  hours. Now the strategy sees every amplitude rounded to 11 significant bits; `stats["store_underflow"]` counts
+  values stored as subnormals. On 1047 rows of an 82 MHz band-hour that a plain float16 cast overflows 506,258
+  times (the 5-m baselines and the brightest rows, up to 5e6): 0 overflows, 41 of 1.8e7 flags differ from float32.
+- `estimate_memory(n_rows, n_chan, config)`: the device state (equal to `memory()["device"]`), the step work and
+  the host ring before allocating; `bin_capacity(config)`.
+- `estimate_memory` also returns `device_kept` (the window strategy's work buffers, kept between blocks) and
+  `device_step` (the larger step's transient arrays + the lane strategy's work); `device_work` = their sum. A
+  caller budgets `state + kept + max(step + what else stays in the pool, its own peak)`: in gsi's camera engine
+  the snapshot imager keeps ~70 % of its peak through the lane step (the first validation: pool 13.5-13.6 GB at
+  73 / 82 MHz for an estimate of 12.8).
+- Defaults `row_batch` 2048 -> 1024 and `lane_mem_gb` 2.0 -> 1.0: the lane step's arrays and work 3.62 -> 1.81 GB
+  at 61776 x 48. Memory knobs only (not in `key()`): the masks do not depend on them
+  (`test_memory_knobs_do_not_change_the_masks`); the lane strategy runs in passes of half as many baselines.
+- Failures leave the flagger usable (gsi retries a camera_push that ran out of GPU memory once instead of stopping
+  the band): `push` makes the device copies and the bin of the block it closes before it changes any state, so an
+  exception while appending leaves `n` unchanged and the same push can be made again; an exception while deciding
+  keeps the snapshot and the decisions already made in that call, leaves the failed block undecided (its
+  persistence and RMS history are updated only after everything that can fail), and the new `decide()` (or the
+  next `push` / `flush`) returns them all, once and in order, with the masks, parts and counts of an uninterrupted
+  stream (`test_a_failure_leaves_the_stream_usable`). The masks of a stream without failures are unchanged.
+
+### GPU AOFlagger (`aoflag_gpu.py`)
+
+- `flag_window_amp(amp, orig, rows=, work=, batch=)`: the strategy without its final threshold_timestep_rms(4) and
+  the per-time-step RMS values that test uses. `_flag_batch(..., final_timestep=True)` is unchanged by default.
+- `make_work(nb, n_chan, n_time)` (private work buffers), `drop_work(n_chan, n_time)` (drop one shared shape).
+- The CUDA source is unchanged; `source_sha256()` of this version starts with `50a2d88b1af0` (gsi
+  `camera.kernels_pin`); v0.5.1's pin `cb50580775b5` does not match it (re-pin hour-mode configs that use v0.6.0).
+- Tests: `tests/test_aoflag_gpu_window.py` (GPU).
+
+### Pilot V statistics (`snapshot.py`, `hour.py`)
+
+- `snapshot.v_stats_from_samples` returns the pilot V image's central-box rms and its max |V| (orca's snapshot
+  QA columns `rms_jy_per_beam`, `peak_jy_per_beam`) from one computation; `v_rms_from_samples` is its rms (the
+  same value). `hour.snapshot_v_stats(snaps, N, sdeg, params)`: both per snapshot, as `snapshot_qa`'s
+  "compute". gsi camera mode's two-stage QA writes them into the snapshot QA table. Test:
+  `tests/test_gpu.py::test_pilot_v_stats_from_samples`.
+
+### Versions
+
+`Project.toml` 0.5.1 -> 0.6.0; the `ttcalx_imager` Python package 0.5.1 -> 0.6.0.
+
 ## v0.5.1 (2026-12-03, gsi v5.1 GPU AOFlagger)
 
 v0.5.0 plus the bit-exact GPU AOFlagger, a new module that nothing calls unless a caller opts in. The

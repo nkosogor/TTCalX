@@ -20,6 +20,7 @@ Used by the OVRO-LWA GPU pipeline (gsi). With default settings the peeler is bit
 | `v0.4.0` | v4 | Imager speed switches (`ttcalx_imager.FAST_ENV`); same images |
 | `v0.5.0` | v5, v5.1 | Fast peel (`peel_fast=true`) and imager `TTCALX_V5=1` |
 | `v0.5.1` | v5.2 | Bit-exact GPU AOFlagger (`ttcalx_imager.aoflag_gpu`) |
+| `v0.6.0` (unreleased, `feature/v0.6-camera`) | v6 | Streaming AOFlagger for camera mode (`ttcalx_imager.camera_flag`) |
 
 Last nightly run: gsi v4 (until 2026-11-24); the next nightly runs gsi v5.2 with `v0.5.1`. Details: [CHANGELOG.md](CHANGELOG.md).
 

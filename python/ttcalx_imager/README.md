@@ -78,6 +78,70 @@ of the correlations' flags as the initial mask) and ORs the result into every co
   `tests/test_aoflag_gpu_amp.py` (`flag_hour_amp` against the same references and against `flag_hour`,
   batches, in-place use, unaligned input, input checks; `amplitude` and `provenance` without a GPU).
 
+## Streaming AOFlagger for a radio camera (`camera_flag`)
+
+`ttcalx_imager.camera_flag.StreamingFlagger` decides the flags of every block of 6 snapshots (1 min) once 12 more
+(2 min) have arrived, from GPU state, instead of after the whole band-hour (gsi v6 `mode: camera`). Defaults: the
+UNIFORM configuration of the camera study (`camera_flag.UNIFORM`, key `120_12p60+h+P90+L.rollH.95`), one setting
+for every band:
+
+* window: the exact strategy WITHOUT its final threshold_timestep_rms(4) (`aoflag_gpu.flag_window_amp`) on the 120
+  full-resolution snapshots ending 2 min after the block, preceded by 10 one-minute bins of the past (bin means
+  over unflagged snapshots, repeated 6x; flagged when < 3 unflagged);
+* h: AOFlagger's timestep rule (|v| > 4 sd, iterative, median-subtracted) per baseline over the trailing 359
+  per-snapshot residual RMS values, each from the window that decided its snapshot;
+* P90: (baseline, channel) cells in the window mask for >= 90 % of the trailing 359 snapshots;
+* L.95: every block, the full strategy (`flag_hour_amp`) on the clock hour so far (before 60 snapshots: the
+  trailing 359) at full resolution from a host ring (`lane="binned"`: on the 1-min bins on the GPU; `"off"`);
+  cells flagged in >= 95 % are flagged;
+* the amplitude ring, the 1-min bins and the lane's host ring in float16 (`store="float32"` keeps float32), each
+  baseline of each snapshot scaled by a power of two so that its largest amplitude is stored in [2^14, 2^15)
+  (an int8 exponent beside it; `encode_f16` / `decode_f16`). The scaling is exact: the strategy sees the
+  amplitudes rounded to 11 significant bits, with no overflow (5-m baselines reach 5e6, beyond float16's 65504)
+  and full precision down to 2^-29 of the baseline's maximum. `stats["store_overflow"]` (0 by construction) and
+  `stats["store_underflow"]` (values stored as float16 subnormals: 3.7e3 of 7.2e7 on the brightest 82 MHz rows)
+  count what is left.
+
+```python
+from ttcalx_imager import aoflag_gpu
+from ttcalx_imager.camera_flag import StreamingFlagger
+f = StreamingFlagger(n_cross_rows, n_chan)                     # CuPy, the GPU AOFlagger, UNIFORM
+for snap in stream:                                            # time order
+    amp = aoflag_gpu.amplitude(data_cross)                     # (rows, chan, 4) float32 |V|
+    for d in f.push(amp, flags_cross.any(axis=2), new_hour=snap.first_of_hour, tag=snap.stem):
+        use(d.tag, d.mask)                                     # final (rows, chan) bool, OR into the 4 corrs
+for d in f.flush():                                            # end of the stream
+    use(d.tag, d.mask)
+```
+
+* GPU memory (61776 x 48): state 4.7 GB in float16 (ring 3.0 GB, mask ring, 40 bins, RMS history, persistence;
+  8.6 GB in float32), plus the window strategy's work buffers (`window_mem_gb`, 1 GB, kept between blocks) and,
+  while a step runs, the larger of the window and lane steps' arrays for one row batch with the lane strategy's
+  work: 1.8 GB with the defaults `row_batch` 1024 / `lane_mem_gb` 1 (3.6 GB with 2048 / 2, the settings of the
+  first validation, where the stream engine's pool reached 13.6 GB of its 14 GB limit beside the snapshot
+  imager's resident ~4.5 GB). These knobs only bound memory: rows and baselines are flagged independently, so
+  the masks do not depend on them (CPU test; the GPU AOFlagger's batch independence: `test_aoflag_gpu.py`,
+  `test_aoflag_gpu_amp.py`). Host ring 9.7 GB (19.1 GB in float32; `lane_capacity` 400 snapshots).
+  `estimate_memory(n_rows, n_chan, config)` gives these numbers before allocating (`device_state`,
+  `device_kept`, `device_step`, `device_work`, `device_peak`, `host`; gsi checks the GPU budget with them);
+  `memory()`, `summary()` and `stats` report counts, timings and memory.
+* Failures (a GPU out of memory) leave the state usable: an exception while appending a snapshot leaves `n`
+  unchanged (push it again); one while deciding keeps the snapshot and the decisions already made, and
+  `decide()` (or the next `push` / `flush`) returns them with the rest, as an uninterrupted stream would.
+* `CameraFlagConfig` validates the settings; `backend="numpy"` with a strategy (e.g. `ThresholdStrategy`, a
+  stand-in, NOT AOFlagger) runs the same bookkeeping without a GPU; `keep_parts=True` attaches each mask's parts
+  (window, RMS values, timestep, persistent, lane) to the decisions.
+* `aoflag_gpu.flag_window_amp(amp, orig, rows=, work=)` returns the strategy's mask without its final timestep test
+  and the RMS values that test would use (NaN for rows not run); `make_work` / `drop_work` manage private and shared
+  work buffers. The final test applied to the same window's values reproduces `flag_hour_amp`.
+* Tests: `tests/test_camera_flag.py` (no GPU: an index-based emulation of the study's reference scripts, compared
+  part by part for float32 / float16 storage and every lane mode, decision timing, hour starts, validation;
+  float16 storage of amplitudes from 1e-6 to 1e6: no overflow, exact masks against the emulation on rounded
+  amplitudes, invariance under power-of-two baseline scales; `estimate_memory` against the allocation),
+  `tests/test_aoflag_gpu_window.py` and `tests/test_camera_flag_gpu.py` (GPU: the window split; the study's
+  UNIFORM masks of a real band-hour reproduced bit for bit; float16 against float32, also on the 82 MHz rows
+  above float16's range).
+
 ## Tuning environment variables
 
 All are optional.  **The defaults are 748884a's behaviour** for the MS hour job and the snapshot
