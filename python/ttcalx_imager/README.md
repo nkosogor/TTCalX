@@ -18,6 +18,66 @@ pytest python/ttcalx_imager/tests        # GPU tests are skipped without CuPy/CU
 
 Full documentation: [docs/src/gpu-clean-imager.md](../../docs/src/gpu-clean-imager.md).
 
+## AOFlagger on the GPU (`aoflag_gpu`)
+
+`ttcalx_imager.aoflag_gpu.flag_hour(data, flags, rows=cross_rows)` runs the OVRO-LWA AOFlagger
+strategy `LWA_opt_GH1.lua` (md5 `78a63457d23484d6b49ad8ea3de45d0e`, `aoflag_gpu.STRATEGY_MD5`) on band-hour
+time x frequency images (one per cross-correlation baseline, 4 correlations as 8 real/imaginary images, the OR
+of the correlations' flags as the initial mask) and ORs the result into every correlation, exactly as gsi v3
+`aoflag_hour` does through AOFlagger's Python API.
+
+* Reference reproduced bit for bit: **AOFlagger 3.2.1 of the `aoflagger` Python wheel** in the `development`
+  env (bundled `libaoflagger-050bda61.so.0`, PORTABLE build, AVX2 SumThreshold paths); also equal to the
+  aoflagger 3.2 CLI. Every operation of the strategy is reproduced with the same float32 rounding sequence
+  (libstdc++ `nth_element` permutation for the winsorized mode, AVX2 "Dumas" vertical SumThreshold, the
+  horizontal missing-sample window as written, x87 80-bit long-double RMS / standard deviations emulated with
+  integer arithmetic, NVRTC `--fmad=false -ftz=false`).
+* Only this strategy is implemented: `aoflag_gpu.check_strategy(path)` (or `flag_hour(..., strategy=path)`)
+  raises `StrategyMismatch` for any other file.
+* `data`: `(n_time, n_rows, n_chan, 4)` complex64, `flags`: same shape bool (other dtypes raise); numpy
+  or CuPy (result stays on the GPU). `rows`: rows to flag; **pass the cross-correlations** -- `rows=None`
+  flags every row, autocorrelations included. Rows not listed are returned unchanged. Baselines whose
+  initial mask (OR over the correlations) is full are not run, their output being the full mask:
+  `full_mask="or"` (default) sets all 4 correlations, as gsi `aoflag_hour` (AOFlagger's output ORed into
+  every correlation); `full_mask="keep"` leaves their flags as they are, as fast-calibration's
+  `aoflag_worker` (which skips them). The OR over the correlations is the same. At most 4096 channels
+  (`MAX_CHAN`, checked); any number of time steps.
+* numpy inputs run on every visible GPU (`AOFLAG_GPU_DEVICES=0,1` to choose): batches of contiguous row spans
+  from a shared queue, two pinned staging slots per GPU, multi-threaded host gather
+  (`AOFLAG_GPU_HOST_THREADS`, default 8) overlapped with the kernels. Page-locked inputs
+  (`aoflag_gpu.register_host(array)`, ~0.05 s per GB, once per reused buffer) are copied by DMA without
+  staging. `flag_hour(..., out=X)` writes the result into X (numpy or CuPy, like `flags`; `out=flags`
+  updates in place). `aoflag_gpu.flag_many([(data, flags, rows, out),
+  ...])` runs several inputs of one shape (the 15 fast-calibration subbands) through one queue.
+* GPU memory: ~170 B per baseline per (time x channel) pixel (2.9 MB for 359 x 48); the batch is chosen so the
+  work memory stays below `AOFLAG_GPU_MEM_GB` (default 6) and the free memory; buffers are reused across
+  calls of the same shape (`aoflag_gpu.free_buffers()` releases them).
+* Exact speed-ups that can be switched off for checks: `AOFLAG_GPU_EARLY_EXIT=0` (SumThreshold lines that
+  provably cannot flag are skipped), `AOFLAG_GPU_SUMTHR_SMEM_MAX=0` (small images: the whole SumThreshold in
+  shared memory). `AOFLAG_GPU_FUSED=1` (CuPy inputs): one-block-per-baseline kernel, exact, not faster.
+* Speed (lwacalim05, 2 x A4000, warm calls, flags identical to AOFlagger, ranges over repeated runs):
+  gsi band-hour 359 x 61776 x 48: 3.1-4.1 s of kernels on one GPU, 3.1-3.6 s from pageable numpy on
+  2 GPUs, 1.9-2.2 s from page-locked memory (CPU: 28-32 s with 24 processes, 67 s with 10);
+  fast-calibration 15 subbands of 6 x 192: 4.1-4.7 s pageable / 2.6 s page-locked on 2 GPUs (CPU as in
+  production, 15 x 2 processes: 43.5 s). A process's first call also allocates buffers (~2 s).
+* Compiled once per process (~1.5 s NVRTC), cached in `AOFLAG_GPU_CACHE_DIR` (default
+  `/dev/shm/aoflag_gpu_<uid>`, `off` disables); `aoflag_gpu.COMPILE_INFO` records time and cache hits.
+* `AOFLAG_GPU_PROFILE=1`: per-kernel times in `aoflag_gpu.PROFILE` (synchronising; tuning only).
+* Amplitude entry point (gsi v3): `flag_hour_amp(amp, orig, rows=, mask=)` on CuPy arrays, `amp`
+  `(n_time, n_rows, n_chan, 4)` float32 = `aoflag_gpu.amplitude(data)` (|V| rounded as the kernels compute it
+  from complex data) and `orig` `(n_time, n_rows, n_chan)` uint8 = `flags.any(axis=3)`; returns the per-sample
+  mask that `flag_hour(data, flags, rows)` ORs into every correlation (bit for bit; may be written in place
+  over `orig`). A caller that builds a band-hour snapshot by snapshot keeps 17 bytes per sample instead of 36.
+* Provenance and pinning: `aoflag_gpu.provenance()` gives the module path, the package version, the SHA-256
+  of `aoflag_gpu.py` + `aoflag_gpu.cu` (`source_sha256()`), the git commit when the module is a tracked file
+  of a checkout (`git_dirty` if modified), the strategy md5 and the reference reproduced; callers record it
+  with their flags. `matches_pin(pin)`: a prefix (>= 7 hex digits) of the source hash, or of the clean git
+  commit; gsi (`v3.aoflag_gpu_pin`) and fast-calibration (`--aoflag-gpu-pin`) refuse other kernels.
+* Tests: `tests/test_aoflag_gpu.py` (expected flags from AOFlagger's Python API on the inputs of
+  `tests/aoflag_fixture.py`; the long-double emulation against the host's x87 when g++ is available);
+  `tests/test_aoflag_gpu_amp.py` (`flag_hour_amp` against the same references and against `flag_hour`,
+  batches, in-place use, unaligned input, input checks; `amplitude` and `provenance` without a GPU).
+
 ## Tuning environment variables
 
 All are optional.  **The defaults are 748884a's behaviour** for the MS hour job and the snapshot
