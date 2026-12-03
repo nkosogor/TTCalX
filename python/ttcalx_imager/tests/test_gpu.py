@@ -193,6 +193,27 @@ def test_snapshot_psf_includes_w_term():
     assert np.abs(with_w - without_w).max() > 1e-2          # the test is sensitive to the w-term
 
 
+def test_pilot_v_stats_from_samples():
+    """v_stats_from_samples: rms is v_rms_from_samples' value (and hour.snapshot_qa's "compute"), peak the
+    image's max |V| (a 5 Jy source at the phase centre); a snapshot without samples gives NaN for both."""
+    from ttcalx_imager import hour
+    from ttcalx_imager.snapshot import v_rms_from_samples, v_stats_from_samples
+    N, sdeg = 128, 0.5
+    u, v, w = _samples(3000, 25.0, 25.0, seed=4)
+    rng = np.random.default_rng(5)
+    V = (5.0 + 0.3 * (rng.normal(size=u.size) + 1j * rng.normal(size=u.size))).astype(np.complex64)
+    u, v, w = (x.astype(np.float32) for x in (u, v, w))          # the dtypes of msio.load_samples
+    s = dict(u=u, v=v, w=w, nw=np.ones(u.size, np.float32), V=V, stem="x")
+    P = bands.SNAPSHOT_CLEAN_I
+    d = v_stats_from_samples(s, N, sdeg, P.robust, P.taper_inner_tukey, scope="hour")
+    assert d["rms"] == v_rms_from_samples(s, N, sdeg, P.robust, P.taper_inner_tukey, scope="hour")
+    assert abs(d["peak"] - 5.0) < 0.1
+    assert hour.snapshot_v_stats([s, s], N, sdeg, P) == [d, d]
+    assert hour.snapshot_qa([s], N, sdeg, P, qa="compute") == [d["rms"]]
+    e = dict(s, u=u[:0], v=v[:0], w=w[:0], nw=s["nw"][:0], V=V[:0])
+    assert all(math.isnan(x) for x in v_stats_from_samples(e, N, sdeg).values())
+
+
 def test_hour_psf_includes_w_term(tmp_path, monkeypatch):
     """Hour PSF (w-snapshot mode, rotated snapshot frames) = image of a unit point source at the
     hour phase centre with the w-term, as WSClean: compare with a direct DFT in the hour frame."""

@@ -599,11 +599,12 @@ class SnapshotImager:
             wr.shutdown(wait=True)
 
 
-def v_rms_from_samples(s, N, scale_deg, robust=0.0, tukey_inner=30.0, svd_tol=1e-4, eps=1e-4, scope="snap"):
-    """QA statistic of one loaded snapshot (msio.load_samples dict): std of the central box of the
-    dirty Stokes V image made with the snapshot's own Briggs weights (= orca pilot snapshot)."""
+def v_stats_from_samples(s, N, scale_deg, robust=0.0, tukey_inner=30.0, svd_tol=1e-4, eps=1e-4, scope="snap"):
+    """Pilot V statistics of one loaded snapshot (msio.load_samples dict) from the dirty Stokes V image made with
+    the snapshot's own Briggs weights (= orca pilot snapshot): {"rms": std of the central QA box, "peak": max |V|
+    over the image} (the two columns of orca's snapshot QA table).  No unflagged data: both NaN."""
     if len(s["u"]) == 0:
-        return float("nan")                # no unflagged data: rejected by qa_reject
+        return dict(rms=float("nan"), peak=float("nan"))     # rejected by qa_reject
     sc = math.radians(scale_deg)
     u = cp.asarray(s["u"]); v = cp.asarray(s["v"]); w = cp.asarray(s["w"]); nw = cp.asarray(s["nw"])
     WG = WeightGrid(N, sc, robust, tukey_inner or None)
@@ -612,4 +613,10 @@ def v_rms_from_samples(s, N, scale_deg, robust=0.0, tukey_inner=30.0, svd_tol=1e
     svd = snapshot_svd(N, sc, float(cp.abs(w).max()), svd_tol)
     S = SampleSet(u, v, w, iw, N, sc, svd=svd, eps=eps, precompute=False, scope=scope)
     img = to_ws(S.grid(cp.asarray(s["V"]))) / float(iw.sum())
-    return box_std(img)
+    return dict(rms=box_std(img), peak=float(cp.abs(img).max()))
+
+
+def v_rms_from_samples(s, N, scale_deg, robust=0.0, tukey_inner=30.0, svd_tol=1e-4, eps=1e-4, scope="snap"):
+    """QA statistic of one loaded snapshot (msio.load_samples dict): std of the central box of the
+    dirty Stokes V image made with the snapshot's own Briggs weights (= orca pilot snapshot)."""
+    return v_stats_from_samples(s, N, scale_deg, robust, tukey_inner, svd_tol, eps, scope)["rms"]

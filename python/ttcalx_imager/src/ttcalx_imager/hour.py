@@ -571,6 +571,14 @@ def snapshot_qa(snaps, N, sdeg, params, qa="auto", qa_dir=None, log=None):
     return out
 
 
+def snapshot_v_stats(snaps, N, sdeg, params):
+    """Per-snapshot pilot V statistics computed from the samples, the statistic of snapshot_qa's "compute" (the
+    same rms): [{"rms": central-box std, "peak": max |V|}] in the order of ``snaps`` (gsi camera mode's two-stage
+    QA writes both into the snapshot QA table)."""
+    from .snapshot import v_stats_from_samples
+    return [v_stats_from_samples(s, N, sdeg, params.robust, params.taper_inner_tukey, scope="hour") for s in snaps]
+
+
 def _as_product(p, pols):
     """HourProduct, or a legacy (tag, n_intervals, CleanParams) tuple."""
     if isinstance(p, bands.HourProduct):
