@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased (`feature/aoflag-gpu`, on v0.5.0)
+## v0.5.1 (2026-12-03, gsi v5.1 GPU AOFlagger)
+
+v0.5.0 plus the bit-exact GPU AOFlagger, a new module that nothing calls unless a caller opts in. The
+peeler, the imager and their defaults are v0.5.0's unchanged.
 
 ### Bit-exact GPU AOFlagger (`python/ttcalx_imager/src/ttcalx_imager/aoflag_gpu.py`, `aoflag_gpu.cu`)
 
@@ -19,8 +22,19 @@
 - Speed (lwacalim05, 2 x A4000): gsi band-hour (359 x 61776 x 48) 3.1-4.1 s of kernels on one GPU
   (CPU AOFlagger 28-32 s on 24 processes); fast-calibration 15 subbands 4.1-4.7 s on 2 GPUs (CPU 43.5 s).
 - Tests: `tests/test_aoflag_gpu.py`, `tests/test_aoflag_gpu_amp.py` (GPU tests skip without CuPy / a device).
+- Kernel pin: `source_sha256()` of this release starts with `cb50580775b5` (gsi `v3.aoflag_gpu_pin`).
 - Development history: TTCalX branches `exp/aoflag-gpu` and `exp/aoflag-gpu-fast` (up to 4117323, on 9f6b345);
-  this branch is that code squashed onto v0.5.0 plus the amplitude entry point and provenance.
+  this release is that code squashed onto v0.5.0 plus the amplitude entry point and provenance.
+
+### Packaging
+
+- `aoflag_gpu.cu` is package data of `ttcalx_imager` (`[tool.setuptools.package-data]` in `pyproject.toml`), so
+  wheels and non-editable installs carry the CUDA source the module compiles at run time (before, only an
+  editable install worked). Test: `tests/test_packaging.py` (builds a wheel and lists it).
+
+### Versions
+
+`Project.toml` 0.5.0 -> 0.5.1; the `ttcalx_imager` Python package 0.5.0 -> 0.5.1.
 
 ## v0.5.0 (2026-11-24, gsi v5)
 
